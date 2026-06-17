@@ -4,6 +4,8 @@ Live audio transcription to Markdown, right from Claude Code or Cursor. macOS on
 
 Records your microphone and system audio, transcribes in real-time using [whisper.cpp](https://github.com/ggerganov/whisper.cpp) with Metal GPU acceleration, and writes a clean timestamped transcript to a Markdown file. No cloud APIs, everything runs locally on your Mac.
 
+In interactive Claude Code or Cursor terminals, transcribe-md shows a live dashboard with elapsed recording time, output file, capture mode, language/model, current chunk progress, pending transcription queue, and the latest completed transcript lines. Non-interactive runs keep plain log output by default.
+
 Supports **99 languages** including Lithuanian, using OpenAI's Whisper large-v3-turbo model.
 
 ## What it does
@@ -87,6 +89,7 @@ In Claude Code or Cursor, use the `/transcribe-md` slash command:
 /transcribe-md --mic-only notes.md             → Mic only, no system audio
 /transcribe-md --language lt susitikimas.md    → Record in Lithuanian
 /transcribe-md --language auto meeting.md      → Auto-detect spoken language
+/transcribe-md --ui plain meeting.md           → Disable the live terminal dashboard
 /transcribe-md --devices                       → List available microphones
 /transcribe-md --setup                         → Install dependencies without recording
 ```
@@ -108,6 +111,7 @@ Or run the script directly:
 | `--language <CODE>`   | Spoken language code (default: `en`). See [Languages](#languages) |
 | `--model <NAME\|PATH>` | Override model: `base.en`, `large-v3-turbo-q5`, or a `.bin` path |
 | `--prompt <TEXT>`     | Initial-prompt vocabulary hint passed to whisper. Useful for code-switched speech (e.g. `--prompt 'workshop design API frontend backend'`) |
+| `--ui <MODE>`         | Terminal interface: `auto`, `live`, or `plain`. Default `auto` shows the live dashboard only in interactive terminals |
 | `--no-enhance`        | Disable the default LLM cleanup pass (see [Transcript cleanup](#transcript-cleanup)) |
 | `--enhance-model <ALIAS>` | Model alias for cleanup (default: `sonnet`)                |
 | `--enhance-system-prompt <TEXT>` | Replace the default cleanup system prompt entirely (for domain-specific cleanup) |
@@ -233,7 +237,8 @@ python3 ~/.cache/transcribe-cli/whisper.cpp/models/convert-h5-to-ggml.py \
 3. **Chunked processing** — Audio is recorded in configurable chunks (default 10s) and transcribed in parallel
 4. **Transcription** — whisper.cpp runs locally with Metal GPU acceleration. English uses `base.en`; all other languages use `large-v3-turbo-q5` with the appropriate `-l` language flag
 5. **Deduplication** — When using speakers (no headphones), the mic picks up system audio. transcribe-md uses text similarity matching to detect and remove these echoes
-6. **Output** — Timestamped, speaker-labeled Markdown appended to your file in real-time
+6. **Live UI** — In interactive terminals, an ANSI dashboard updates while recording and shows completed transcript lines as chunks finish
+7. **Output** — Timestamped, speaker-labeled Markdown appended to your file in real-time
 
 ## Requirements
 
