@@ -34,6 +34,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from collections import deque
 from pathlib import Path
 
 # ── Configuration ──────────────────────────────────────────────────────────
@@ -83,6 +85,7 @@ active_model_path = None    # set by ensure_whisper() before recording
 active_language_flag = None  # e.g. "lt", or None for English
 pending_threads = []
 file_lock = threading.Lock()
+ui_state = None
 
 # Optional whisper initial prompt: biases the decoder toward a given vocabulary.
 # Most useful for code-switched non-English+English ("workshop", "skills", "API" etc.)
@@ -142,6 +145,233 @@ CLEANUP_SYSTEM_PROMPT_TEMPLATE = (
     "- If input is empty or pure noise, return [unclear]\n"
     "- Output ONLY the cleaned text — no preamble, explanation, quotes, or notes"
 )
+
+
+def _format_duration(seconds):
+    seconds = max(0, int(seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _fit(text, width):
+    text = str(text)
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return text[:width]
+    return text[: width - 1] + "…"
+
+
+def _bar(fraction, width=18):
+    fraction = min(1.0, max(0.0, fraction))
+    filled = int(round(fraction * width))
+    return "#" * filled + "-" * (width - filled)
+
+
+def _display_transcript_line(markdown_line):
+    line = re.sub(r"^\*\*\[([^\]]+)\]\s+([^:]+):\*\*\s*", r"[\1] \2: ", markdown_line)
+    line = re.sub(r"^\*\*\[([^\]]+)\]\*\*\s*", r"[\1] ", line)
+    return line
+
+
+class SessionState:
+    """Thread-safe state for the live terminal dashboard."""
+
+    def __init__(self, md_path, mode, language, model_name, chunk_duration, duration_minutes):
+        self.lock = threading.Lock()
+        self.started_at = datetime.datetime.now()
+        self.output_path = str(md_path)
+        self.mode = mode
+        self.language = language or "en"
+        self.model_name = model_name or Path(active_model_path).name
+        self.chunk_duration = chunk_duration
+        self.duration_minutes = duration_minutes
+        self.current_chunk = 0
+        self.current_chunk_started_at = None
+        self.pending_jobs = 0
+        self.status = "Starting"
+        self.latest_lines = deque(maxlen=6)
+        self.events = deque(maxlen=4)
+        self.done = False
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "started_at": self.started_at,
+                "output_path": self.output_path,
+                "mode": self.mode,
+                "language": self.language,
+                "model_name": self.model_name,
+                "chunk_duration": self.chunk_duration,
+                "duration_minutes": self.duration_minutes,
+                "current_chunk": self.current_chunk,
+                "current_chunk_started_at": self.current_chunk_started_at,
+                "pending_jobs": self.pending_jobs,
+                "status": self.status,
+                "latest_lines": list(self.latest_lines),
+                "events": list(self.events),
+                "done": self.done,
+            }
+
+    def set_status(self, message, event=True):
+        message = str(message).strip()
+        if not message:
+            return
+        with self.lock:
+            self.status = message
+            if event:
+                ts = datetime.datetime.now().strftime("%H:%M:%S")
+                self.events.append(f"[{ts}] {message}")
+
+    def begin_chunk(self, number, started_at):
+        with self.lock:
+            self.current_chunk = number
+            self.current_chunk_started_at = started_at
+            self.status = f"Recording chunk {number}"
+
+    def job_started(self):
+        with self.lock:
+            self.pending_jobs += 1
+            self.status = "Transcribing previous chunk"
+
+    def job_finished(self):
+        with self.lock:
+            self.pending_jobs = max(0, self.pending_jobs - 1)
+            if self.pending_jobs:
+                self.status = f"Finishing {self.pending_jobs} queued transcription(s)"
+
+    def add_transcript_lines(self, lines):
+        display_lines = [_display_transcript_line(line) for line in lines]
+        with self.lock:
+            self.latest_lines.extend(display_lines)
+            if display_lines:
+                self.status = f"Wrote {len(display_lines)} transcript line(s)"
+
+    def mark_done(self):
+        with self.lock:
+            self.done = True
+            self.status = "Done"
+
+
+class LiveRenderer:
+    def __init__(self, state, stream=None, refresh=0.25):
+        self.state = state
+        self.stream = stream or sys.stderr
+        self.refresh = refresh
+        self.running = False
+        self.thread = None
+        self.last_height = 0
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        self.stream.write("\033[?25l")
+        self.stream.flush()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+        if self.thread:
+            self.thread.join(timeout=1)
+        self.draw()
+        self.stream.write("\033[?25h\n")
+        self.stream.flush()
+
+    def _loop(self):
+        while self.running:
+            self.draw()
+            time.sleep(self.refresh)
+
+    def draw(self):
+        lines = self._render_lines()
+        if self.last_height:
+            self.stream.write(f"\033[{self.last_height}A")
+        for i in range(max(self.last_height, len(lines))):
+            self.stream.write("\033[2K")
+            if i < len(lines):
+                self.stream.write(lines[i])
+            self.stream.write("\n")
+        self.last_height = len(lines)
+        self.stream.flush()
+
+    def _render_lines(self):
+        snap = self.state.snapshot()
+        now = datetime.datetime.now()
+        width = min(shutil.get_terminal_size((100, 30)).columns, 120)
+        inner = max(20, width - 2)
+
+        elapsed = (now - snap["started_at"]).total_seconds()
+        if snap["duration_minutes"]:
+            total = snap["duration_minutes"] * 60
+            timer = f"{_format_duration(elapsed)} / {_format_duration(total)}"
+        else:
+            timer = _format_duration(elapsed)
+
+        chunk_started = snap["current_chunk_started_at"]
+        if chunk_started:
+            chunk_elapsed = min(
+                snap["chunk_duration"],
+                max(0, (now - chunk_started).total_seconds()),
+            )
+            chunk_fraction = chunk_elapsed / snap["chunk_duration"] if snap["chunk_duration"] else 0
+            chunk = (
+                f"Chunk {snap['current_chunk']}: "
+                f"{_format_duration(chunk_elapsed)} / {_format_duration(snap['chunk_duration'])} "
+                f"[{_bar(chunk_fraction)}]"
+            )
+        else:
+            chunk = "Chunk: waiting"
+
+        status = snap["status"]
+        if snap["done"]:
+            title = "transcribe-md | Done"
+        else:
+            title = "transcribe-md | Recording"
+
+        lines = [
+            f"\033[1m{_fit(title, inner)}\033[0m",
+            "-" * inner,
+            _fit(f"Elapsed: {timer}   Pending: {snap['pending_jobs']}   {chunk}", inner),
+            _fit(f"Output: {snap['output_path']}", inner),
+            _fit(
+                f"Mode: {snap['mode']}   Language: {snap['language']}   Model: {snap['model_name']}   Chunk: {snap['chunk_duration']}s",
+                inner,
+            ),
+            _fit(f"Status: {status}", inner),
+            "",
+            "Latest transcript:",
+        ]
+
+        latest = snap["latest_lines"]
+        if latest:
+            transcript_lines = latest[-6:]
+        else:
+            transcript_lines = ["(waiting for the first completed chunk)"]
+        transcript_lines = transcript_lines + [""] * (6 - len(transcript_lines))
+        lines.extend(_fit(line, inner) for line in transcript_lines)
+
+        lines.append("")
+        lines.append("Recent events:")
+        events = snap["events"][-3:]
+        events = events + [""] * (3 - len(events))
+        lines.extend(_fit(event, inner) for event in events)
+
+        return lines
+
+
+def _use_live_ui(mode):
+    if mode == "plain":
+        return False
+    if mode == "live":
+        return True
+    return sys.stderr.isatty() and os.environ.get("TERM", "") not in ("", "dumb")
 
 
 def _language_name(code):
@@ -245,6 +475,9 @@ def _llm_cleanup_batch(segments, language="en"):
 
 
 def log(msg):
+    if ui_state is not None:
+        ui_state.set_status(msg)
+        return
     ts = datetime.datetime.now().strftime("%H:%M:%S")
     print(f"\033[90m[{ts}]\033[0m {msg}", file=sys.stderr, flush=True)
 
@@ -525,7 +758,7 @@ def _deduplicate(merged):
 # ── Chunk processing ───────────────────────────────────────────────────────
 
 
-def process_dual_chunk(mic_wav, sys_wav, md_path, chunk_start):
+def process_dual_chunk(mic_wav, sys_wav, md_path, chunk_start, state=None):
     """Transcribe mic + system audio, merge by timestamp, append to file."""
     sys_converted = None
     try:
@@ -568,6 +801,8 @@ def process_dual_chunk(mic_wav, sys_wav, md_path, chunk_start):
         with file_lock:
             with open(md_path, "a") as f:
                 f.write(block)
+        if state:
+            state.add_transcript_lines(lines)
 
         preview = merged[0][2][:80] if merged else ""
         log(f"{len(merged)} segment(s) transcribed -- {preview}")
@@ -582,9 +817,11 @@ def process_dual_chunk(mic_wav, sys_wav, md_path, chunk_start):
                 os.unlink(p)
             except OSError:
                 pass
+        if state:
+            state.job_finished()
 
 
-def process_single_chunk(mic_wav, md_path, chunk_start):
+def process_single_chunk(mic_wav, md_path, chunk_start, state=None):
     """Transcribe mic audio, append to file."""
     try:
         text = transcribe_plain(mic_wav)
@@ -596,9 +833,12 @@ def process_single_chunk(mic_wav, md_path, chunk_start):
             text = _llm_cleanup(text, language=(active_language_flag or "en"))
 
         ts = chunk_start.strftime("%H:%M:%S")
+        line = f"**[{ts}]** {text}"
         with file_lock:
             with open(md_path, "a") as f:
-                f.write(f"**[{ts}]** {text}\n\n")
+                f.write(f"{line}\n\n")
+        if state:
+            state.add_transcript_lines([line])
 
         log(f"{text[:80]}{'...' if len(text) > 80 else ''}")
 
@@ -609,16 +849,21 @@ def process_single_chunk(mic_wav, md_path, chunk_start):
             os.unlink(mic_wav)
         except OSError:
             pass
+        if state:
+            state.job_finished()
 
 
 # ── Main loop ──────────────────────────────────────────────────────────────
 
 
-def run(md_path, mic_idx, dual, chunk_duration, duration_minutes=None):
-    global running
+def run(md_path, mic_idx, dual, chunk_duration, duration_minutes=None,
+        ui_mode="auto", language="en", model_name=None):
+    global running, ui_state
 
     tmp = Path(tempfile.mkdtemp(prefix="transcribe_"))
     n = 0
+    renderer = None
+    state = None
 
     deadline = None
     if duration_minutes:
@@ -630,6 +875,12 @@ def run(md_path, mic_idx, dual, chunk_duration, duration_minutes=None):
         f.write(f"\n\n---\n\n## Transcript{lang_note} -- {now.strftime('%Y-%m-%d %H:%M')}\n\n")
 
     mode = "Dual (mic + system)" if dual else "Mic only"
+    if _use_live_ui(ui_mode):
+        state = SessionState(md_path, mode, language, model_name, chunk_duration, duration_minutes)
+        ui_state = state
+        renderer = LiveRenderer(state)
+        renderer.start()
+
     log(f"Output: {md_path}")
     dur_str = f" | Duration: {duration_minutes}min" if duration_minutes else ""
     log(f"Mode: {mode} | Chunk: {chunk_duration}s{dur_str}")
@@ -640,6 +891,8 @@ def run(md_path, mic_idx, dual, chunk_duration, duration_minutes=None):
     def on_signal(sig, _frame):
         global running
         running = False
+        if state:
+            state.set_status("Stopping after current chunk...")
 
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
@@ -653,6 +906,8 @@ def run(md_path, mic_idx, dual, chunk_duration, duration_minutes=None):
 
             n += 1
             chunk_start = datetime.datetime.now()
+            if state:
+                state.begin_chunk(n, chunk_start)
 
             # Start mic recording
             mic_wav = tmp / f"mic_{n:05d}.wav"
@@ -677,10 +932,12 @@ def run(md_path, mic_idx, dual, chunk_duration, duration_minutes=None):
                 continue
 
             # Transcribe in background thread
+            if state:
+                state.job_started()
             if dual and sys_wav and sys_wav.exists() and sys_wav.stat().st_size > 1000:
                 t = threading.Thread(
                     target=process_dual_chunk,
-                    args=(mic_wav, sys_wav, md_path, chunk_start),
+                    args=(mic_wav, sys_wav, md_path, chunk_start, state),
                     daemon=True,
                 )
             else:
@@ -692,7 +949,7 @@ def run(md_path, mic_idx, dual, chunk_duration, duration_minutes=None):
                         pass
                 t = threading.Thread(
                     target=process_single_chunk,
-                    args=(mic_wav, md_path, chunk_start),
+                    args=(mic_wav, md_path, chunk_start, state),
                     daemon=True,
                 )
             t.start()
@@ -719,7 +976,13 @@ def run(md_path, mic_idx, dual, chunk_duration, duration_minutes=None):
             for t in pending_threads:
                 t.join(timeout=60)
         shutil.rmtree(tmp, ignore_errors=True)
-        log("Done.")
+        if state:
+            state.mark_done()
+            if renderer:
+                renderer.stop()
+            ui_state = None
+        else:
+            log("Done.")
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────
@@ -822,6 +1085,13 @@ Examples:
             "template isn't what you want."
         ),
     )
+    p.add_argument(
+        "--ui", choices=("auto", "live", "plain"), default="auto", metavar="MODE",
+        help=(
+            "Terminal interface mode: auto, live, or plain (default: auto). "
+            "auto uses the live dashboard only in an interactive terminal."
+        ),
+    )
 
     args = p.parse_args()
 
@@ -837,6 +1107,7 @@ Examples:
 
     # ── Resolve language and model ─────────────────────────────────────
     language = (args.language or "en").lower()
+    chosen_model = None
 
     # Non-English defaults: bump chunk size from 10s -> 20s. Whisper was trained on
     # 30s windows, so 10s chunks cause mid-word splices on inflectional languages.
@@ -851,6 +1122,7 @@ Examples:
         global active_model_path, active_language_flag
         active_model_path = Path(args.model)
         active_language_flag = language if language != "en" else None
+        chosen_model = active_model_path.name
         if not shutil.which("brew"):
             sys.exit("Error: Homebrew is required — https://brew.sh")
         ensure_ffmpeg()
@@ -924,7 +1196,16 @@ Examples:
         log("System audio: disabled (--mic-only)")
 
     # ── Run ────────────────────────────────────────────────────────────
-    run(md_path, mic_idx, dual, args.chunk, args.duration)
+    run(
+        md_path,
+        mic_idx,
+        dual,
+        args.chunk,
+        args.duration,
+        ui_mode=args.ui,
+        language=language,
+        model_name=chosen_model,
+    )
 
 
 if __name__ == "__main__":

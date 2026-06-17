@@ -26,6 +26,7 @@ Record and transcribe audio to a timestamped markdown file using whisper.cpp wit
 - `--language <CODE>` — Spoken language code (default: `en`, or `$TRANSCRIBE_MD_LANGUAGE` env var). Use `lt` for Lithuanian, `auto` to auto-detect. Non-English automatically uses the multilingual model (~500 MB, pre-downloaded by installer).
 - `--model <NAME|PATH>` — Override model: `base.en` (~150 MB, English only), `large-v3-turbo-q5` (~500 MB, multilingual), or absolute path to a custom `.bin` file.
 - `--prompt <TEXT>` — Initial-prompt vocabulary hint for whisper. Useful for code-switched speech, e.g. `--prompt 'workshop design API frontend backend'` to preserve English tech terms.
+- `--ui <auto|live|plain>` — Terminal interface mode (default: `auto`). `auto` shows the live dashboard in interactive Claude Code/Cursor terminals and falls back to plain logs otherwise.
 - `--no-enhance` — Disable the default LLM cleanup pass (faster, no `claude` CLI required). By default each transcribed segment runs through `claude -p` (your active Claude Code session, no separate API key) for typo/morphology correction and English-term restoration. Cleanup is language-aware and runs in parallel with the next chunk's whisper.
 - `--enhance-model <ALIAS>` — Model alias for cleanup (default: `sonnet`). Examples: `sonnet`, `opus`, `haiku`.
 - `--enhance-system-prompt <TEXT>` — Replace the default cleanup prompt entirely (for domain-specific cleanup like medical or legal jargon).
@@ -40,6 +41,7 @@ Record and transcribe audio to a timestamped markdown file using whisper.cpp wit
 - `/transcribe-md --language lt --duration 30 meeting.md` — Lithuanian, 30-minute limit
 - `/transcribe-md --language auto notes.md` — Auto-detect spoken language
 - `/transcribe-md --no-enhance notes.md` — Skip cleanup pass (faster, raw whisper output)
+- `/transcribe-md --ui plain meeting.md` — Use plain log output instead of the live dashboard
 - `/transcribe-md --language lt --prompt 'workshop design API' meeting.md` — Tech-meeting vocabulary hint
 - `/transcribe-md --enhance-model haiku notes.md` — Use cheaper Haiku model for cleanup
 
@@ -54,6 +56,7 @@ Ask the user:
 
 - Records mic via ffmpeg and system audio via a Swift helper (ScreenCaptureKit)
 - Transcribes in real-time using whisper.cpp with Metal GPU acceleration
+- Shows a live terminal dashboard in interactive sessions: elapsed time, output path, mode, language/model, current chunk progress, pending transcription queue, and latest completed transcript lines
 - English uses `base.en` model; all other languages use `large-v3-turbo-q5` (multilingual)
 - Mic echoes of system audio are automatically deduplicated
 - Output: `**[HH:MM:SS] You:** text` and `**[HH:MM:SS] Them:** text`
